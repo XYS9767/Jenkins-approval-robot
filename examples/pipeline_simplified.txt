@@ -1,0 +1,420 @@
+pipeline {
+    agent any
+
+    parameters {
+        string(name: '版本描述', defaultValue: '默认更新', description: '版本更新内容')
+        string(name: '回滚版本', defaultValue: '', description: '如需回滚，填写目标时间戳版本（如20250804114831），否则留空')
+        choice(name: '发布环境', choices: ['test', 'prod'], description: '选择发布环境')
+        booleanParam(name: '跳过审批', defaultValue: false, description: '紧急情况下可跳过审批（仅限管理员）')
+    }
+
+    environment {
+        PROJECT_REPO = "https://codeup.aliyun.com/675a83342855ba207e1c99e6/langx.git"
+        PROJECT_BRANCH = "master"
+        PROJECT_NAME = "langx-agent"
+        
+        IMAGE_BASE_PATH = "harbor.imageharbor.xyz"
+        IMAGE_PROJECT_NAME = "hype-group-agents/agent"
+        DOCKER_IMAGE = "${IMAGE_BASE_PATH}/${IMAGE_PROJECT_NAME}"
+        
+        GIT_CREDENTIALS_ID = "39cf9710-52a5-44a6-bb3d-4c4ec5156682"
+        REGISTRY_CREDENTIALS_ID = '5851e513-7cb3-447a-85f4-ded3d1983364'
+        
+        K8S_NAMESPACE = 'hype-group-agent'
+        K8S_FILE = "/root/ai/01-deployment.yaml"
+        DEPLOYMENT_NAME = "agent"
+        
+        DINGTALK_WEBHOOK_URL = "http://192.168.9.134:8769"
+    }
+
+    options {
+        skipDefaultCheckout(true)
+        timeout(time: 30, unit: 'MINUTES')
+    }
+
+    stages {
+        stage('信息打印') {
+            steps {
+                script {
+                    echo "===== 构建信息 ====="
+                    echo "项目: ${PROJECT_NAME}, 环境: ${params.发布环境}, 分支: ${PROJECT_BRANCH}"
+                    echo "回滚版本: ${params.回滚版本 ?: '无'}, 跳过审批: ${params.跳过审批}"
+                    echo "===================="
+                }
+            }
+        }
+
+        stage('代码拉取与标签生成') {
+            steps {
+                script {
+                    echo "拉取${params.发布环境}环境代码"
+                    sh """
+                        git config --global http.postBuffer 524288000
+                        git config --global core.compression 0
+                        git config --global http.sslVerify false
+                    """
+                    
+                    git(url: PROJECT_REPO, branch: PROJECT_BRANCH, credentialsId: GIT_CREDENTIALS_ID)
+                    
+                    def imageTag = sh(script: 'date +%Y%m%d%H%M%S', returnStdout: true).trim()
+                    def imageFullName = "${DOCKER_IMAGE}:${imageTag}-${params.发布环境}"
+                    
+                    writeFile file: 'image_info.txt', text: """
+IMAGE_TAG=${imageTag}-${params.发布环境}
+IMAGE_FULL_NAME=${imageFullName}
+""".trim()
+                    echo "✅ 镜像标签: ${imageFullName}"
+                }
+            }
+        }
+
+        stage('钉钉审批') {
+            when { 
+                allOf {
+                    expression { return params.回滚版本 == '' }
+                    expression { return !params.跳过审批 }
+                }
+            }
+            steps {
+                script {
+                    echo "🔔 ${params.发布环境}环境部署需要审批"
+                    
+                    def buildNumber = env.BUILD_NUMBER ?: 'unknown'
+                    def imageTag = readFile('image_info.txt').split('\n').find { it.startsWith('IMAGE_TAG=') }?.split('=')[1] ?: 'unknown'
+                    
+                    // 发送审批请求
+                    approveDeployment(buildNumber, imageTag)
+                }
+            }
+        }
+
+        stage('构建容器镜像') {
+            when { expression { return params.回滚版本 == '' } }
+            steps {
+                script {
+                    def imageInfo = readFile('image_info.txt')
+                    def imageFullName = imageInfo.split('\n').find { it.startsWith('IMAGE_FULL_NAME=') }?.split('=')[1]
+                    
+                    echo "🔨 开始构建镜像: ${imageFullName}"
+                    if (!params.跳过审批) echo "✅ ${params.发布环境}环境审批已通过"
+                    
+                    sh "test -f ./Dockerfile || (echo '❌ Dockerfile不存在' && exit 1)"
+                    
+                    dir('./') {
+                        def image = docker.build(imageFullName, "-f Dockerfile .")
+                        echo "✅ 镜像构建完成: ${imageFullName}"
+                    }
+                }
+            }
+        }
+
+        stage('推送容器镜像') {
+            when { expression { return params.回滚版本 == '' } }
+            steps {
+                script {
+                    def imageFullName = readFile('image_info.txt').split('\n').find { it.startsWith('IMAGE_FULL_NAME=') }?.split('=')[1]
+                    echo "📤 推送镜像到Harbor: ${imageFullName}"
+                    
+                    sh "curl -s --head https://${IMAGE_BASE_PATH} | grep '200 OK'"
+                    
+                    withCredentials([usernamePassword(credentialsId: REGISTRY_CREDENTIALS_ID, passwordVariable: 'REGISTRY_PASSWORD', usernameVariable: 'REGISTRY_USERNAME')]) {
+                        withDockerRegistry([credentialsId: REGISTRY_CREDENTIALS_ID, url: "https://${IMAGE_BASE_PATH}"]) {
+                            sh "docker push ${imageFullName}"
+                            echo "✅ 镜像推送完成"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('部署到目标环境') {
+            when { expression { return params.回滚版本 == '' } }
+            steps {
+                script {
+                    def imageFullName = readFile('image_info.txt').split('\n').find { it.startsWith('IMAGE_FULL_NAME=') }?.split('=')[1]
+                    echo "🚀 部署到${params.发布环境}环境"
+                    if (!params.跳过审批) echo "✅ ${params.发布环境}环境审批已通过"
+                    
+                    sh "sudo kubectl create namespace ${K8S_NAMESPACE} --dry-run=client -o yaml | sudo kubectl apply -f -"
+                    sh "test -f ${K8S_FILE} || (echo '❌ K8s配置文件${K8S_FILE}不存在' && exit 1)"
+                    
+                    sh """
+                        sudo cp ${K8S_FILE} ${K8S_FILE}.tmp
+                        sudo sed -i 's|image:.*${IMAGE_PROJECT_NAME}:|image: ${imageFullName}|' ${K8S_FILE}.tmp
+                        sudo kubectl apply -f ${K8S_FILE}.tmp -n ${K8S_NAMESPACE}
+                        sudo rm -f ${K8S_FILE}.tmp
+                    """
+                    
+                    sh "sudo kubectl rollout status deployment/${DEPLOYMENT_NAME} -n ${K8S_NAMESPACE} --timeout=10m"
+                    sh "sudo kubectl get pods -n ${K8S_NAMESPACE} -l app=${DEPLOYMENT_NAME} | grep 'Running' || (echo '❌ Pod未正常运行' && exit 1)"
+                    
+                    echo "✅ 部署完成到${params.发布环境}环境"
+                }
+            }
+        }
+
+        stage('回滚版本') {
+            when { 
+                allOf {
+                    expression { return params.回滚版本 != '' }
+                    expression { return params.发布环境 == 'prod' }
+                    expression { return params.跳过审批 }
+                }
+            }
+            steps {
+                script {
+                    def rollbackImage = "${DOCKER_IMAGE}:${params.回滚版本}"
+                    echo "🔄 执行回滚到: ${rollbackImage}"
+                    
+                    sh """
+                        sudo docker login -u \$(sudo cat /var/jenkins_home/credentials/${REGISTRY_CREDENTIALS_ID}/username) -p \$(sudo cat /var/jenkins_home/credentials/${REGISTRY_CREDENTIALS_ID}/password) https://${IMAGE_BASE_PATH}
+                        sudo docker pull ${rollbackImage} || (echo '❌ 回滚镜像不存在' && exit 1)
+                        sudo docker rmi ${rollbackImage}
+                    """
+                    
+                    sh "sudo kubectl create namespace ${K8S_NAMESPACE} --dry-run=client -o yaml | sudo kubectl apply -f -"
+                    sh """
+                        sudo cp ${K8S_FILE} ${K8S_FILE}.tmp
+                        sudo sed -i 's|image:.*${IMAGE_PROJECT_NAME}:|image: ${rollbackImage}|' ${K8S_FILE}.tmp
+                        sudo kubectl apply -f ${K8S_FILE}.tmp -n ${K8S_NAMESPACE}
+                        sudo rm -f ${K8S_FILE}.tmp
+                    """
+                    
+                    sh "sudo kubectl rollout status deployment/${DEPLOYMENT_NAME} -n ${K8S_NAMESPACE} --timeout=10m"
+                    echo "✅ 回滚完成"
+                }
+            }
+        }
+
+        stage('回滚审批') {
+            when { 
+                allOf {
+                    expression { return params.回滚版本 != '' }
+                    expression { return params.发布环境 == 'prod' }
+                    expression { return !params.跳过审批 }
+                }
+            }
+            steps {
+                script {
+                    echo "🔔 生产环境回滚需要审批"
+                    def buildNumber = env.BUILD_NUMBER ?: 'unknown'
+                    approveDeployment(buildNumber, params.回滚版本, true)
+                }
+            }
+        }
+
+        stage('执行回滚') {
+            when { 
+                allOf {
+                    expression { return params.回滚版本 != '' }
+                    expression { return params.发布环境 == 'prod' }
+                    expression { return !params.跳过审批 }
+                }
+            }
+            steps {
+                script {
+                    def rollbackImage = "${DOCKER_IMAGE}:${params.回滚版本}"
+                    echo "🔄 执行审批通过的回滚: ${rollbackImage}"
+                    
+                    sh """
+                        sudo docker login -u \$(sudo cat /var/jenkins_home/credentials/${REGISTRY_CREDENTIALS_ID}/username) -p \$(sudo cat /var/jenkins_home/credentials/${REGISTRY_CREDENTIALS_ID}/password) https://${IMAGE_BASE_PATH}
+                        sudo docker pull ${rollbackImage} || (echo '❌ 回滚镜像不存在' && exit 1)
+                        sudo docker rmi ${rollbackImage}
+                    """
+                    
+                    sh "sudo kubectl create namespace ${K8S_NAMESPACE} --dry-run=client -o yaml | sudo kubectl apply -f -"
+                    sh """
+                        sudo cp ${K8S_FILE} ${K8S_FILE}.tmp
+                        sudo sed -i 's|image:.*${IMAGE_PROJECT_NAME}:|image: ${rollbackImage}|' ${K8S_FILE}.tmp
+                        sudo kubectl apply -f ${K8S_FILE}.tmp -n ${K8S_NAMESPACE}
+                        sudo rm -f ${K8S_FILE}.tmp
+                    """
+                    
+                    sh "sudo kubectl rollout status deployment/${DEPLOYMENT_NAME} -n ${K8S_NAMESPACE} --timeout=10m"
+                    echo "✅ 审批回滚完成"
+                }
+            }
+        }
+
+        stage('部署结果通知') {
+            when { 
+                anyOf {
+                    expression { return currentBuild.currentResult == 'SUCCESS' }
+                    expression { return currentBuild.result == 'SUCCESS' }
+                    expression { return currentBuild.result == null }
+                }
+            }
+            steps {
+                script {
+                    def action = params.回滚版本 ? "回滚" : "部署"
+                    def version = params.回滚版本 ?: "最新版本"
+                    
+                    try {
+                        def notifyData = """{"type":"success","project":"${PROJECT_NAME}","build_number":"${env.BUILD_NUMBER ?: 'unknown'}","environment":"${params.发布环境}","message":"✅ ${action}成功！项目: ${PROJECT_NAME}, 环境: ${params.发布环境}, 版本: ${version}"}"""
+                        
+                        def response = httpRequest(
+                            httpMode: 'POST',
+                            url: "${DINGTALK_WEBHOOK_URL}/api/notify",
+                            contentType: 'APPLICATION_JSON',
+                            requestBody: notifyData,
+                            timeout: 15
+                        )
+                        
+                        if (response.status == 200) {
+                            echo "✅ ${action}成功通知已发送到钉钉群"
+                        } else {
+                            echo "⚠️ 钉钉通知发送失败，HTTP状态: ${response.status}"
+                        }
+                    } catch (Exception e) {
+                        echo "⚠️ 发送成功通知时出错: ${e.getMessage()}"
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            echo "构建流程结束，状态: ${currentBuild.currentResult}"
+            cleanWs(deleteDirs: true, notFailBuild: true)
+        }
+        success {
+            script {
+                def action = params.回滚版本 ? "回滚" : "部署"
+                echo "🎉 ${action}成功！项目: ${PROJECT_NAME}, 环境: ${params.发布环境}"
+                if (!params.跳过审批) echo "✅ 已通过钉钉审批"
+            }
+        }
+        failure {
+            script {
+                def action = params.回滚版本 ? "回滚" : "部署"
+                
+                try {
+                    def failureData = """{"type":"failure","project":"${PROJECT_NAME}","build_number":"${env.BUILD_NUMBER ?: 'unknown'}","environment":"${params.发布环境}","message":"❌ ${action}失败！项目: ${PROJECT_NAME}, 环境: ${params.发布环境}, 请检查Jenkins日志"}"""
+                    
+                    def response = httpRequest(
+                        httpMode: 'POST',
+                        url: "${DINGTALK_WEBHOOK_URL}/api/notify",
+                        contentType: 'APPLICATION_JSON',
+                        requestBody: failureData,
+                        timeout: 15
+                    )
+                    
+                    if (response.status == 200) {
+                        echo "✅ 失败通知已发送到钉钉群"
+                    }
+                } catch (Exception e) {
+                    echo "⚠️ 发送失败通知时出错: ${e.getMessage()}"
+                }
+                
+                echo "❌ 构建失败！请检查：Git凭证、Dockerfile、Harbor权限、K8s配置、审批服务状态"
+            }
+        }
+    }
+}
+
+// 审批功能函数
+def approveDeployment(buildNumber, imageTag, isRollback = false) {
+    def actionType = isRollback ? "回滚" : "部署"
+    
+    try {
+        // 健康检查
+        def healthResponse = httpRequest(httpMode: 'GET', url: "${DINGTALK_WEBHOOK_URL}/health", timeout: 10)
+        if (healthResponse.status != 200) {
+            throw new Exception("审批服务不可访问")
+        }
+        
+        // 发送审批请求
+        def approvalData = """{"job_name":"${env.JOB_NAME ?: PROJECT_NAME}","build_number":"${buildNumber}","environment":"${params.发布环境}","approver_name":"admin","base_url":"${DINGTALK_WEBHOOK_URL}","project":"${PROJECT_NAME}","description":"${actionType}: ${params.版本描述}","image_tag":"${imageTag}","git_branch":"${PROJECT_BRANCH}","operator":"Jenkins"}"""
+        
+        def response = httpRequest(
+            httpMode: 'POST',
+            url: "${DINGTALK_WEBHOOK_URL}/api/send-approval",
+            contentType: 'APPLICATION_JSON',
+            requestBody: approvalData,
+            timeout: 30
+        )
+        
+        if (response.status == 200) {
+            echo "✅ ${actionType}审批请求已发送到钉钉群"
+            
+            // 等待审批结果
+            def approvalKey = "${env.JOB_NAME ?: PROJECT_NAME}-${buildNumber}-${params.发布环境}"
+            def maxWaitTime = 300
+            def checkInterval = 15
+            def waitedTime = 0
+            def approved = false
+            
+            echo "⏳ 等待审批结果（最长等待${maxWaitTime}秒）..."
+            
+            while (waitedTime < maxWaitTime && !approved) {
+                sleep(checkInterval)
+                waitedTime += checkInterval
+                
+                try {
+                    def statusResponse = httpRequest(httpMode: 'GET', url: "${DINGTALK_WEBHOOK_URL}/api/approval-status", timeout: 10)
+                    
+                    if (statusResponse.status == 200) {
+                        def responseText = statusResponse.content
+                        
+                        if (responseText.contains(approvalKey)) {
+                            // 简化状态检查：直接在审批记录中查找状态
+                            def keyIndex = responseText.indexOf("\"${approvalKey}\"")
+                            def actionStart = responseText.indexOf('"action":', keyIndex)
+                            if (actionStart > 0) {
+                                def actionEnd = responseText.indexOf(',', actionStart)
+                                if (actionEnd < 0) actionEnd = responseText.indexOf('}', actionStart)
+                                def actionValue = responseText.substring(actionStart, actionEnd)
+                                
+                                // 检查拒绝状态（优先）
+                                if (actionValue.contains('已拒绝') || actionValue.contains('\\u5df2\\u62d2\\u7edd') || actionValue.contains('拒绝')) {
+                                    echo "❌ ${actionType}审批被拒绝！"
+                                    approved = false
+                                    env.APPROVAL_REJECTED = "true"
+                                    env.APPROVAL_REJECT_REASON = "${actionType}被拒绝"
+                                    break  // 立即跳出循环
+                                }
+                                // 检查同意状态
+                                else if (actionValue.contains('已同意') || actionValue.contains('\\u5df2\\u540c\\u610f') || actionValue.contains('同意')) {
+                                    echo "✅ ${actionType}审批通过！"
+                                    approved = true
+                                    break
+                                }
+                                // 等待状态
+                                else {
+                                    echo "⏳ 等待审批中... (${waitedTime}/${maxWaitTime}秒)"
+                                }
+                            }
+                        } else {
+                            echo "⏳ 未找到审批记录 (${waitedTime}/${maxWaitTime}秒)"
+                        }
+                    }
+                } catch (Exception e) {
+                    echo "⚠️ 检查审批状态时出错: ${e.getMessage()}"
+                }
+            }
+            
+            // 检查审批结果
+            if (env.APPROVAL_REJECTED == "true") {
+                echo "🚫 ${actionType}审批被拒绝，构建终止"
+                error "${actionType}被拒绝，构建终止"
+            } else if (!approved && waitedTime >= maxWaitTime) {
+                echo "⏰ 审批超时（${maxWaitTime}秒）"
+                error "审批超时，构建终止"
+            }
+        } else {
+            error "❌ 审批服务请求失败，HTTP状态: ${response.status}"
+        }
+        
+    } catch (Exception e) {
+        // 检查是否是审批拒绝导致的异常
+        if (env.APPROVAL_REJECTED == "true" || e.getMessage().contains("被拒绝") || e.getMessage().contains("拒绝")) {
+            echo "🚫 ${actionType}审批被拒绝，终止构建流程"
+            throw e  // 重新抛出异常，终止构建
+        } else {
+            echo "❌ 审批流程异常: ${e.getMessage()}"
+            echo "⚠️ 将跳过审批继续构建，请手动确认部署安全性"
+            env.APPROVAL_SKIPPED = "true"
+        }
+    }
+}

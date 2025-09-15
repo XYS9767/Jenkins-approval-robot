@@ -1,0 +1,109 @@
+{
+  "meta": {
+    "version": "2.0",
+    "description": "Jenkins钉钉审批配置（简化版）",
+    "last_updated": "2025-09-10T02:00:00Z"
+  },
+  "environments": {
+    "test": {
+      "require_approval": false,
+      "auto_deploy": true
+    },
+    "staging": {
+      "require_approval": true,
+      "timeout_minutes": 30
+    },
+    "production": {
+      "require_approval": true,
+      "timeout_minutes": 60
+    }
+  },
+  "approvers": [
+    {
+      "id": "Ripenlife",
+      "name": "行雁书",
+      "dingtalk_id": "user001",
+      "department": "运维部",
+      "permissions": {
+        "environments": ["test", "staging", "production"],
+        "projects": ["*"]
+      },
+      "active": true
+    }
+  ],
+  "project_rules": {
+    "web-frontend": {
+      "staging": ["Ripenlife"],
+      "production": ["Ripenlife"]
+    },
+    "api-backend": {
+      "staging": ["Ripenlife"],
+      "production": ["Ripenlife"]
+    },
+    "mobile-app": {
+      "staging": ["Ripenlife"],
+      "production": ["Ripenlife"]
+    }
+  },
+  "_comment": "=== 以下是注释掉的示例配置，可以根据需要取消注释并修改 ===",
+  "_commented_approvers": [
+    {
+      "_comment": "开发部审批人示例",
+      "id": "li_si", 
+      "name": "李四",
+      "dingtalk_id": "user002",
+      "department": "开发部",
+      "permissions": {
+        "environments": ["test", "staging"],
+        "projects": ["web-frontend", "mobile-app"]
+      },
+      "active": true
+    },
+    {
+      "_comment": "测试部审批人示例",
+      "id": "wang_wu",
+      "name": "王五",
+      "dingtalk_id": "user003", 
+      "department": "测试部",
+      "permissions": {
+        "environments": ["test", "staging"],
+        "projects": ["web-frontend", "api-backend", "mobile-app"]
+      },
+      "active": true
+    },
+    {
+      "_comment": "系统管理员示例",
+      "id": "admin",
+      "name": "系统管理员",
+      "dingtalk_id": "admin001",
+      "department": "管理层",
+      "permissions": {
+        "environments": ["test", "staging", "production"],
+        "projects": ["*"]
+      },
+      "active": true
+    }
+  ],
+  "_commented_project_rules": {
+    "_comment": "项目审批规则示例（多人审批时使用）",
+    "web-frontend": {
+      "staging": ["li_si", "wang_wu"],
+      "production": ["Ripenlife", "admin"]
+    },
+    "api-backend": {
+      "staging": ["Ripenlife", "wang_wu"],
+      "production": ["Ripenlife", "admin"]
+    },
+    "mobile-app": {
+      "staging": ["li_si", "wang_wu"],
+      "production": ["li_si", "admin"]
+    }
+  },
+  "_usage_instructions": {
+    "添加新审批人": "将 _commented_approvers 中的示例复制到 approvers 数组中，修改相关信息",
+    "修改审批人权限": "在 permissions 中设置 environments 和 projects 权限",
+    "添加项目规则": "在 project_rules 中为每个项目的每个环境指定首选审批人",
+    "钉钉用户ID获取": "联系钉钉管理员或通过钉钉开放平台API获取",
+    "配置生效": "保存文件后自动热加载，无需重启服务"
+  }
+}
